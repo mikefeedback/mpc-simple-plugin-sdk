@@ -18,6 +18,7 @@ Yours go on the SD card and run through the same host as the built-in ones.
 ```
 include/mpcsimple/   MPC Simple's CLAP extensions, plain C (need only the CLAP headers)
   mpcs_screen_ext.h    com.mpcsimple.screen/1: a page of the plugin's own
+  mpcs_pads_ext.h      com.mpcsimple.pads/1: a page that plays the pads, lights them, SHIFT + F1 / F3
   mpcs_fx_ext.h        param hints, param text, sidechain bus
   mpcs_process_ext.h   com.mpcsimple.sample-process/1: Sample Edit PROCESS plugins
 sdk/                 the C++ SDK (C++20): describe a plugin, write its DSP
@@ -106,6 +107,27 @@ plugin's settings (SETTINGS).
 With the SDK, override `hasView()` and `draw(View&)` instead; the SDK offers the
 extension for you (see `sdk/mpcs_effect.h` and `sdk/stock_pages.h`).
 
+## A page that plays the pads (`com.mpcsimple.pads/1`)
+
+A plugin with a page can take the pads while that page shows. They then play
+the plugin instead of the program:
+
+- Every running copy gets each pad on its note input port: `CLAP_EVENT_NOTE_ON`
+  (key = the pad, 0-127: bank A pad 1 = 0, bank B pad 1 = 16), the held pad's
+  pressure as `CLAP_EVENT_NOTE_EXPRESSION` / `CLAP_NOTE_EXPRESSION_PRESSURE`,
+  and `CLAP_EVENT_NOTE_OFF`.
+- The page's own instance hears `pad()` on the main thread too, to pick what
+  the knobs show (`show_section`) and redraw.
+- `set_light` lights pads (0xRRGGBB). Once a plugin lights any pad, the pads it
+  hasn't lit are off; set them all back to `MPCS_PAD_LIGHT_HOST` to hand them back.
+- `set_value` changes one of its settings as the user would (saved, undoable,
+  sent to every copy).
+- SHIFT + F1 and SHIFT + F3 are its own: `key_info` gives each a label and the
+  actions it takes (click, double click, long press), `key` reports one.
+
+With the SDK: `withPads(def)`, then override `Dsp::noteOn` / `notePressure` /
+`noteOff` (audio thread) and `pad` / `keyInfo` / `key` (UI thread); the
+`Pads&` they get lights the pads, reads and sets values, and picks sections.
 ## MPC Simple's other extensions
 
 All optional, all plain C, in `include/mpcsimple/`.

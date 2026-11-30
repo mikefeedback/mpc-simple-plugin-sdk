@@ -23,6 +23,7 @@ struct Inst {
     bool dirty = true;
     bool jump = true;                       // the next block takes `p` as it is (activate, a state load)
     bool gliding = false;
+    Pads pads;                              // a page that plays the pads: MPC Simple's side
 };
 constexpr uint32_t kGlideBlock = 32;        // frames between glide steps
 constexpr float kGlideMs = 10.0f;           // the glide's time constant
@@ -39,7 +40,17 @@ void applyEvents(Inst& s, const clap_input_events_t* in) {
     const uint32_t n = in->size(in);
     for (uint32_t i = 0; i < n; ++i) {
         const clap_event_header_t* h = in->get(in, i);
-        if (!h || h->space_id != CLAP_CORE_EVENT_SPACE_ID || h->type != CLAP_EVENT_PARAM_VALUE) continue;
+        if (!h || h->space_id != CLAP_CORE_EVENT_SPACE_ID) continue;
+        if (s.def->pads && s.dsp) {                  // (a page that plays the pads: its notes, at the block's start)
+            if (h->type == CLAP_EVENT_NOTE_ON) { const auto* e = reinterpret_cast<const clap_event_note_t*>(h); if (e->key >= 0) s.dsp->noteOn(e->key, (float)e->velocity); continue; }
+            if (h->type == CLAP_EVENT_NOTE_OFF || h->type == CLAP_EVENT_NOTE_CHOKE) { const auto* e = reinterpret_cast<const clap_event_note_t*>(h); if (e->key >= 0) s.dsp->noteOff(e->key); else s.dsp->allNotesOff(); continue; }
+            if (h->type == CLAP_EVENT_NOTE_EXPRESSION) {
+                const auto* e = reinterpret_cast<const clap_event_note_expression_t*>(h);
+                if (e->expression_id == CLAP_NOTE_EXPRESSION_PRESSURE && e->key >= 0) s.dsp->notePressure(e->key, (float)e->value);
+                continue;
+            }
+        }
+        if (h->type != CLAP_EVENT_PARAM_VALUE) continue;
         const auto* e = reinterpret_cast<const clap_event_param_value_t*>(h);
         setValue(s, e->param_id, e->value);
     }
@@ -52,6 +63,10 @@ bool init(const clap_plugin_t* pl) {
     s.p.clear();
     for (const ParamDef& q : s.def->params) s.p.push_back(q.def);
     s.cur = s.p;
+    if (s.def->pads && s.host && s.host->get_extension) {
+        s.pads.h = s.host;
+        s.pads.p = static_cast<const mpcs_host_pads_t*>(s.host->get_extension(s.host, MPCS_EXT_PADS_HOST));
+    }
     return (bool)s.dsp;
 }
 void destroy(const clap_plugin_t* pl) { delete self(pl); }
@@ -86,6 +101,11 @@ void applyOne(Inst& s, const clap_event_header_t* h) {
         case CLAP_EVENT_NOTE_OFF: case CLAP_EVENT_NOTE_CHOKE: {
             const auto* e = reinterpret_cast<const clap_event_note_t*>(h);
             if (e->key >= 0) s.dsp->noteOff(e->key); else s.dsp->allNotesOff(); break;
+        }
+        case CLAP_EVENT_NOTE_EXPRESSION: {
+            const auto* e = reinterpret_cast<const clap_event_note_expression_t*>(h);
+            if (e->expression_id == CLAP_NOTE_EXPRESSION_PRESSURE && e->key >= 0) s.dsp->notePressure(e->key, (float)e->value);
+            break;
         }
         case CLAP_EVENT_MIDI: {
             const auto* e = reinterpret_cast<const clap_event_midi_t*>(h);
@@ -393,6 +413,7 @@ void scrClose(const clap_plugin_t*) {}
 void scrDraw(const clap_plugin_t* pl, mpcs_canvas_t* c, const mpcs_host_screen_t* host, const mpcs_screen_focus_t* f) {
     Inst& s = *self(pl);
     View v{ c, host, s.def };
+    if (s.def->pads) v.pads = &s.pads;
     if (f) { v.section = (int)f->section; v.cursor = f->cursor == CLAP_INVALID_ID ? -1 : (int)f->cursor; v.editing = f->editing; }
     s.dsp->draw(v);
 }
@@ -403,6 +424,19 @@ uint32_t scrCursor(const clap_plugin_t* pl, clap_id* ids, uint32_t cap) {
     return n;
 }
 const mpcs_plugin_screen_t kScreen{ scrOpen, scrClose, scrDraw, scrCursor };
+
+// ---- our pads extension (only for effects with EffectDef::pads) ----
+bool padsWanted(const clap_plugin_t* pl) { return self(pl)->def->pads && self(pl)->dsp; }
+void padsPad(const clap_plugin_t* pl, uint32_t pad, uint32_t what, double v) { Inst& s = *self(pl); if (s.dsp) s.dsp->pad(s.pads, (int)pad, (int)what, (float)v); }
+uint32_t padsKeyInfo(const clap_plugin_t* pl, uint32_t key, char* label, uint32_t cap) {
+    Inst& s = *self(pl);
+    std::string l;
+    const uint32_t a = s.dsp ? s.dsp->keyInfo((int)key, l) : 0;
+    if (label && cap) std::snprintf(label, cap, "%s", l.c_str());
+    return a;
+}
+void padsKey(const clap_plugin_t* pl, uint32_t key, uint32_t action) { Inst& s = *self(pl); if (s.dsp) s.dsp->key(s.pads, (int)key, (int)action); }
+const mpcs_plugin_pads_t kPadsExt{ padsWanted, padsPad, padsKeyInfo, padsKey };
 
 // ---- tail: the DSP's, in frames ----
 uint32_t tailGet(const clap_plugin_t* pl) {
@@ -440,12 +474,13 @@ const void* getExtension(const clap_plugin_t* pl, const char* id) {
     if (!std::strcmp(id, CLAP_EXT_TAIL) && !self(pl)->def->instrument) return &kTail;
     if (!std::strcmp(id, CLAP_EXT_STATE)) return &kState;
     if (!std::strcmp(id, CLAP_EXT_AUDIO_PORTS)) return &kPorts;
-    if (!std::strcmp(id, CLAP_EXT_NOTE_PORTS) && self(pl)->def->instrument) return &kNotePorts;
+    if (!std::strcmp(id, CLAP_EXT_NOTE_PORTS) && (self(pl)->def->instrument || self(pl)->def->pads)) return &kNotePorts;
     if (!std::strcmp(id, MPCS_EXT_PARAM_HINTS)) return &kHints;
     if (!std::strcmp(id, MPCS_EXT_PARAM_TEXT) && self(pl)->def->textWith) return &kParamText;
     if (!std::strcmp(id, MPCS_EXT_SIDECHAIN_BUS) && self(pl)->def->sidechain == MPCS_SIDECHAIN_SEND) return &kSidechain;   // (a receiver is just its second input)
     if (!std::strcmp(id, CLAP_EXT_REMOTE_CONTROLS) && !self(pl)->def->pages.empty()) return &kPages;
     if (!std::strcmp(id, MPCS_EXT_SCREEN) && self(pl)->dsp && self(pl)->dsp->hasView()) return &kScreen;
+    if (!std::strcmp(id, MPCS_EXT_PADS) && self(pl)->def->pads) return &kPadsExt;
     return nullptr;
 }
 void onMainThread(const clap_plugin_t*) {}

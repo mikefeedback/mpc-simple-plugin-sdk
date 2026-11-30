@@ -41,6 +41,7 @@
 #include <clap/clap.h>
 #include "mpcs_fx_ext.h"
 #include "mpcs_screen_ext.h"
+#include "mpcs_pads_ext.h"
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -85,6 +86,7 @@ struct Ctx {
 };
 
 struct View;
+struct Pads;
 
 class Dsp {
 public:
@@ -97,6 +99,8 @@ public:
     virtual void noteOn(int /*key*/, float /*velocity 0..1*/) {}
     virtual void noteOff(int /*key*/) {}
     virtual void allNotesOff() {}
+    // A held note's pressure 0..1 (a page that plays the pads: EffectDef::pads). Audio thread.
+    virtual void notePressure(int /*key*/, float /*pressure*/) {}
     // How long it may still sound after its input goes silent and its output
     // goes quiet (seconds; INFINITY = it may always sound again). The host
     // stops running an effect whose input is silent once its output has
@@ -105,6 +109,14 @@ public:
     // Its page (UI thread): 320 x 160, drawn whole each time.
     virtual bool hasView() const { return false; }
     virtual void draw(View&) {}
+    // A page that plays the pads (EffectDef::pads; mpcs_pads_ext.h). UI thread.
+    // A pad while the page shows (what: MPCS_PAD_DOWN / _PRESSURE / _UP); the
+    // sound side gets it as noteOn / notePressure / noteOff in every copy.
+    virtual void pad(Pads&, int /*pad 0..127*/, int /*what*/, float /*value*/) {}
+    // SHIFT + F1 (key 0) / SHIFT + F3 (key 1): its label and the actions it
+    // takes (MPCS_KEY_* bits; 0 = not used), and one of them used.
+    virtual uint32_t keyInfo(int /*key*/, std::string& /*label*/) { return 0; }
+    virtual void key(Pads&, int /*key*/, int /*action*/) {}
 };
 
 // A value the audio thread writes and the page reads.
@@ -160,12 +172,34 @@ struct EffectDef {
     uint32_t sidechain = 0;
     int busParam = -1;
     std::vector<PresetDef> presets = {};    // factory presets, optional (in their list order)
+    // Its page plays the pads (mpcs_pads_ext.h): a note input port, the pads
+    // as notes + pressure while the page shows, pad lights, SHIFT + F1 / F3.
+    bool pads = false;
 };
 inline EffectDef asSidechain(EffectDef d, uint32_t role, int busParam) { d.sidechain = role; d.busParam = busParam; return d; }
 
 template <class D> std::function<std::unique_ptr<Dsp>()> dsp() { return [] { return std::make_unique<D>(); }; }
 // An instrument for plugin programs: a note input port and no audio input.
 inline EffectDef asInstrument(EffectDef d) { d.instrument = true; return d; }
+// An effect whose page plays the pads (Dsp::pad, keyInfo, key; notes + pressure).
+inline EffectDef withPads(EffectDef d) { d.pads = true; return d; }
+
+// What a page that plays the pads asks of MPC Simple (mpcs_host_pads_t). UI thread.
+struct Pads {
+    const clap_host_t* h = nullptr; const mpcs_host_pads_t* p = nullptr;
+    // Light pad 0..127 0xRRGGBB (0 off; MPCS_PAD_LIGHT_HOST: as MPC Simple would).
+    void light(int pad, uint32_t rgb) const { if (p && p->set_light) p->set_light(h, (uint32_t)pad, rgb); }
+    double value(int param) const { return p && p->value ? p->value(h, (clap_id)param) : 0.0; }
+    // Change a setting as the user would (saved, UNDO, every copy).
+    void setValue(int param, double v) const { if (p && p->set_value) p->set_value(h, (clap_id)param, v); }
+    // The knobs to section (remote-controls page) `s`.
+    void showSection(int s) const { if (p && p->show_section) p->show_section(h, (uint32_t)s); }
+    // Its page drawn again soon (mpcs_host_screen_t::request_redraw).
+    void redraw() const {
+        const auto* sc = h && h->get_extension ? static_cast<const mpcs_host_screen_t*>(h->get_extension(h, MPCS_EXT_SCREEN_HOST)) : nullptr;
+        if (sc && sc->request_redraw) sc->request_redraw(h);
+    }
+};
 
 // ---- settings ----
 inline ParamDef db(const char* n, float lo, float hi, float d)  { return { n, lo, hi, d, Unit::Db }; }
@@ -240,6 +274,7 @@ struct View {
     static constexpr float kTitleH = 26;    // the title row (the page's own)
     mpcs_canvas_t* canvas; const mpcs_host_screen_t* host;
     const EffectDef* def;
+    Pads* pads = nullptr;                   // a page that plays the pads: its lights (else null)
     int section = 0;                        // the current section (remote-controls page)
     int cursor = -1;                        // the setting under the cursor (-1: none)
     bool editing = false;                   // ... being edited
